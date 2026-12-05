@@ -6,9 +6,19 @@
 # Writes to $GITHUB_OUTPUT:
 #   base_digest  the base image's digest now, which the build pins and records in a label
 #   build        true or false
+#   revision     the last commit that touched an image input: what the build records (the
+#                revision label, the commit tag), so a commit to CI, tests or docs builds the
+#                image already published - which .github/ci/publish-gate.sh refuses to push
+#                again - instead of one that differs only by the commit it names
+#   fresh        true when the build is FOR package updates: the build then skips the cache.
+#                The package step's instruction never changes, so a cached build replays the
+#                old layer and applies nothing (the published image again, or one that differs
+#                only by its labels and restarts every server for nothing, every week)
 #
-# A push or a manual run always builds. A SCHEDULED run builds only when there is something to
-# apply, because every image published as :latest restarts every server running it (FluxOS
+# A manual run always builds (and the publish gate still refuses to push an image that is the
+# published one). A SCHEDULED run or a PUSH to main builds only when there is something to
+# apply - a push that touches no image input (CI, tests, README) builds nothing -
+# because every image published as :latest restarts every server running it (FluxOS
 # compares each app's tag digest every six hours and soft-redeploys onto a new one, with no
 # warning in game), and a rebuild of unchanged inputs still gets a new digest.
 #
@@ -43,7 +53,27 @@ base_digest="$(docker buildx imagetools inspect "${base}" --format '{{json .Mani
 echo "base_digest=${base_digest}" >>"${out}"
 echo "base ${base} is ${base_digest}"
 
-if [ "${GITHUB_EVENT_NAME:-}" != "schedule" ]; then
+# The image inputs: the Dockerfile, VERSION, and every path a COPY/ADD takes.
+inputs=(Dockerfile VERSION)
+while read -r line; do
+  read -ra words <<<"${line}"
+  words=("${words[@]:1}")
+  sources=()
+  for w in "${words[@]}"; do
+    [[ "${w}" == --* ]] || sources+=("${w}")
+  done
+  unset 'sources[${#sources[@]}-1]'
+  inputs+=("${sources[@]}")
+done < <(grep -E '^(COPY|ADD)[[:space:]]' Dockerfile | grep -v -- '--from=' || true)
+
+# The revision the build records: the last commit that touched an input.
+input_revision="$(git log -1 --format=%H -- "${inputs[@]}")"
+[ -n "${input_revision}" ] || input_revision="$(git rev-parse HEAD)"
+echo "revision=${input_revision}" >>"${out}"
+echo "image inputs last changed in ${input_revision:0:12}"
+
+if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] || [ -z "${GITHUB_EVENT_NAME:-}" ]; then
+  echo "fresh=false" >>"${out}"
   echo "build=true" >>"${out}"
   echo "a ${GITHUB_EVENT_NAME:-manual} run: building"
   exit 0
@@ -77,17 +107,6 @@ fi
 head_sha="$(git rev-parse HEAD)"
 revision="$(published_label org.opencontainers.image.revision)"
 pending=false
-inputs=(Dockerfile VERSION)
-while read -r line; do
-  read -ra words <<<"${line}"
-  words=("${words[@]:1}")
-  sources=()
-  for w in "${words[@]}"; do
-    [[ "${w}" == --* ]] || sources+=("${w}")
-  done
-  unset 'sources[${#sources[@]}-1]'
-  inputs+=("${sources[@]}")
-done < <(grep -E '^(COPY|ADD)[[:space:]]' Dockerfile | grep -v -- '--from=' || true)
 if [ -z "${revision}" ]; then
   pending=true
   now+=("the published image records no revision (built before this check): pending")
@@ -117,8 +136,10 @@ updates="$(docker run --rm --pull always --user 0 --entrypoint sh "${image}:late
 security="$(grep -- '-security' <<<"${updates}" | awk '{print $2}' || true)"
 urgent="$(grep -E "${URGENT}" <<<"${security}" || true)"
 other="$(grep -c . <<<"${updates}" || true)"
+fresh=false
 if [ -n "${urgent}" ]; then
   now+=("security updates for $(tr '\n' ' ' <<<"${urgent}")")
+  fresh=true
 fi
 if [ "${other:-0}" -gt 0 ]; then
   echo "waiting in the published image: $(awk '{print $2}' <<<"${updates}" | tr '\n' ' ')"
@@ -127,9 +148,12 @@ fi
 
 if [ "${#now[@]}" -gt 0 ]; then
   printf 'building now: %s\n' "${now[@]}"
+  # A build for another reason on the monthly Monday applies the waiting updates too.
+  if [ "${#later[@]}" -gt 0 ] && [ "${monthly}" = true ]; then fresh=true; fi
   echo "build=true" >>"${out}"
 elif [ "${#later[@]}" -gt 0 ] && [ "${monthly}" = true ]; then
   printf 'building (the monthly rebuild): %s\n' "${later[@]}"
+  fresh=true
   echo "build=true" >>"${out}"
 elif [ "${#later[@]}" -gt 0 ]; then
   printf 'left for the monthly rebuild (first Monday): %s\n' "${later[@]}"
@@ -138,3 +162,4 @@ else
   echo "nothing new: ${image}:latest stays as it is, and no server restarts"
   echo "build=false" >>"${out}"
 fi
+echo "fresh=${fresh}" >>"${out}"

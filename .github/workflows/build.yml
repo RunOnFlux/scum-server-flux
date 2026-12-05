@@ -18,6 +18,12 @@ on:
     # or, on the first Monday of the month, anything else.
     - cron: '0 6 * * 1'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Push the image when it differs from the published one. false = build, test and compare only.'
+        type: boolean
+        required: false
+        default: true
 
 env:
   IMAGE_NAME: runonflux/scum-server-flux
@@ -43,13 +49,15 @@ jobs:
       - name: Version is a version
         run: grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' VERSION
 
-  # Is there anything to publish? Always yes for a push or a manual run; for the scheduled run, see
+  # Is there anything to publish? Always yes for a manual run; for a scheduled run or a push, see
   # .github/ci/needs-rebuild.sh. Also resolves the base digest the build pins.
   check:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.check.outputs.build }}
+      fresh: ${{ steps.check.outputs.fresh }}
+      revision: ${{ steps.check.outputs.revision }}
       base: ${{ steps.check.outputs.base }}
       base_digest: ${{ steps.check.outputs.base_digest }}
     steps:
@@ -89,17 +97,20 @@ jobs:
       # image the tests have not run in (the first one published could not unpack a mod,
       # python3-minimal). No second build for the push, which could miss the cache and differ.
       - name: Build
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           load: true
+          # A build for package updates skips the cache, or it replays the old package layer.
+          no-cache: ${{ needs.check.outputs.fresh == 'true' }}
           build-args: |
             FLUX_IMAGE_VERSION=${{ env.VERSION }}
             BASE_IMAGE=${{ needs.check.outputs.base }}@${{ needs.check.outputs.base_digest }}
           tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.revision }}
             org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.base.name=${{ needs.check.outputs.base }}
             org.opencontainers.image.base.digest=${{ needs.check.outputs.base_digest }}
@@ -109,14 +120,29 @@ jobs:
       - name: Test the image
         run: ./tests/test-image.sh "${IMAGE_NAME}:${{ github.sha }}"
 
+      # The tested image is pushed only when it is a different image from the published one. A
+      # build that came from the cache is the published image again (or differs from it only by
+      # a label), and a push would still restart every server: FluxOS soft-redeploys on every
+      # new digest of :latest. See .github/ci/publish-gate.sh.
+      - name: Same image as the published one?
+        id: gate
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          TESTED: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+        run: |
+          config="$(jq -r '."containerimage.config.digest" // empty' <<<"${METADATA}")"
+          [ -n "${config}" ] || config="$(docker image inspect --format '{{.Id}}' "${TESTED}")"
+          .github/ci/publish-gate.sh "${IMAGE_NAME}" "${config}"
+
       # A version tag is written once. A later run on the same VERSION (the weekly rebuild, or a
       # change that forgot to bump it) moves :latest and adds its commit tag, never rewrites
       # :<VERSION>, so a server pinned to a version keeps exactly that image.
       - name: Push the tested image
+        if: steps.gate.outputs.publish == 'true' && github.event.inputs.publish != 'false'
         run: |
           set -euo pipefail
           tested="${IMAGE_NAME}:${{ github.sha }}"
-          tags=(latest "${{ github.sha }}")
+          tags=(latest "${{ needs.check.outputs.revision }}")
           if docker manifest inspect "${IMAGE_NAME}:${VERSION}" >/dev/null 2>&1; then
             echo "::warning::${IMAGE_NAME}:${VERSION} already exists and is not rewritten; bump VERSION to publish a new version tag"
           else
