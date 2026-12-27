@@ -15,6 +15,8 @@
     flux-scum list-add <name> <id>  add one SteamID64 (idempotent, atomic read-modify-write)
     flux-scum list-remove <name> <id>  remove one SteamID64 (idempotent, atomic)
     flux-scum set-list <name> '<json>'   {"ids": ["7656...", ...]}   (names of players: the Players tab)
+    flux-scum list|list-add|list-remove elevated [<id>]  the save's elevated_users table; a change is
+                                    written to the save at the next start, never under a running game
     flux-scum players               every player the save knows (name, SteamID, last login, banned)
     flux-scum file <name>           raid | economy | notifications: the JSON file's text
     flux-scum set-file <name> '<json text>'   validated as JSON, written for the next start
@@ -115,6 +117,10 @@ def _snapshot_minutes():
 
 
 DIVERGE_SECONDS = int(os.environ.get("FLUX_DIVERGE_SECONDS", str(_snapshot_minutes() * 60 + 120)))
+# Elevated users live in the save itself (table elevated_users), which only a start writes. This file on
+# the synced volume holds what the owner asked for: {"add": [ids], "remove": [ids]}.
+ELEVATED = "elevated"
+ELEVATED_FILE = os.path.join(STATE_DIR, "elevated-users.json")
 UPDATE_TARGET_FILE = os.path.join(STATE_DIR, "update-target.json")
 UPDATE_FAILED_FILE = os.path.join(STATE_DIR, "update-failed.json")
 UPDATE_FAILED_SKIP = 6 * 3600
@@ -425,6 +431,91 @@ def write_list(name, ids):
     write_text(list_path(name), "".join(f"{line}\r\n" for line in lines))
 
 
+def read_elevated():
+    """(add, remove): the SteamID64s the owner wants in the save's table, and the ones they took out."""
+    data = read_json(ELEVATED_FILE, {})
+    data = data if isinstance(data, dict) else {}
+
+    def ids(key):
+        value = data.get(key)
+        value = value if isinstance(value, list) else []
+        return list(dict.fromkeys(i for i in value if isinstance(i, str) and STEAM_ID_RE.match(i)))
+    return ids("add"), ids("remove")
+
+
+def write_elevated(add, remove):
+    write_json(ELEVATED_FILE, {"add": add, "remove": remove})
+
+
+def save_elevated(path):
+    """The SteamID64s in a save's elevated_users table, or None when there is no save or table to read."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = c.execute("SELECT user_id FROM elevated_users").fetchall()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    return [str(r[0]) for r in rows if STEAM_ID_RE.match(str(r[0]))]
+
+
+def elevated_shown():
+    """(ids as the panel lists them, ids the save already holds)."""
+    have = save_elevated(LIVE_DB if os.path.isfile(LIVE_DB) else SNAP_DB) or []
+    add, remove = read_elevated()
+    return [i for i in dict.fromkeys(add + have) if i not in remove], have
+
+
+def change_elevated(sid, adding):
+    with locked():
+        shown, _have = elevated_shown()
+        if (sid in shown) == adding:
+            out({"ok": True, "name": ELEVATED, "id": sid, "changed": False, "count": len(shown)})
+            return
+        if adding and len(shown) >= 5000:
+            fail("Too many entries.")
+        add, remove = read_elevated()
+        add = [i for i in add if i != sid] + ([sid] if adding else [])
+        remove = [i for i in remove if i != sid] + ([] if adding else [sid])
+        write_elevated(add, remove)
+    out({"ok": True, "name": ELEVATED, "id": sid, "changed": True, "count": len(shown) + (1 if adding else -1)})
+
+
+def apply_elevated(notes):
+    """Before the game starts (never while it runs): the save's elevated_users table gets the ids the owner
+    added and loses the ones they removed. Rows that are there without the owner having asked (a save from
+    another server, one edited by hand) are taken into the list, so a later restore does not lose them.
+    Never stops a start: whatever goes wrong is a warning."""
+    try:
+        with locked():
+            add, remove = read_elevated()
+            have = save_elevated(LIVE_DB)
+            if have is None:
+                if add:
+                    notes.append("elevated users: no save to write them to yet; they are added at the first restart after the world exists")
+                return
+            found = [i for i in have if i not in add and i not in remove]
+            if found:
+                write_elevated(add + found, remove)
+            insert = [(i,) for i in add if i not in have]
+            delete = [(i,) for i in remove if i in have]
+            if not insert and not delete:
+                return
+            c = sqlite3.connect(f"file:{LIVE_DB}?mode=rw", uri=True, timeout=10)
+            try:
+                with c:
+                    c.executemany("INSERT OR IGNORE INTO elevated_users (user_id) VALUES (?)", insert)
+                    c.executemany("DELETE FROM elevated_users WHERE user_id = ?", delete)
+            finally:
+                c.close()
+        notes.append(f"elevated users: {len(insert)} added to the save, {len(delete)} removed")
+    except Exception as e:  # noqa: BLE001 - a start matters more than this list
+        notes.append(f"WARN elevated users were not applied: {e}")
+
+
 def parse_ids(values):
     ids, bad = [], []
     for v in values:
@@ -434,8 +525,12 @@ def parse_ids(values):
 
 
 def cmd_list(args):
+    if args and args[0] == ELEVATED:
+        shown, have = elevated_shown()
+        out({"name": ELEVATED, "entries": [{"id": i, "extra": "", "pending": i not in have} for i in shown]})
+        return
     if not args or args[0] not in LISTS:
-        fail(f"usage: list {{{'|'.join(LISTS)}}}", 64)
+        fail(f"usage: list {{{'|'.join([*LISTS, ELEVATED])}}}", 64)
     out({"name": args[0], "entries": [{"id": r["id"], "extra": r["extra"]} for r in read_list(args[0])]})
 
 
@@ -459,8 +554,8 @@ def cmd_set_list(args):
 
 
 def one_id(args, verb):
-    if len(args) < 2 or args[0] not in LISTS:
-        fail(f"usage: {verb} {{{'|'.join(LISTS)}}} <steamid64>", 64)
+    if len(args) < 2 or args[0] not in [*LISTS, ELEVATED]:
+        fail(f"usage: {verb} {{{'|'.join([*LISTS, ELEVATED])}}} <steamid64>", 64)
     sid = steam_id(args[1])
     if not sid:
         fail(f"Not a SteamID64: {str(args[1])[:40]}. A SteamID64 is 17 digits starting 7656119.")
@@ -471,6 +566,9 @@ def cmd_list_add(args):
     """One id added to a list, read and written under the lock so two panels (or a stale browser tab) can
     never overwrite each other. Already there: ok, changed false, the file is not touched."""
     name, sid = one_id(args, "list-add")
+    if name == ELEVATED:
+        change_elevated(sid, True)
+        return
     with locked():
         have = [r["id"] for r in read_list(name)]
         if sid in have:
@@ -484,6 +582,9 @@ def cmd_list_add(args):
 
 def cmd_list_remove(args):
     name, sid = one_id(args, "list-remove")
+    if name == ELEVATED:
+        change_elevated(sid, False)
+        return
     with locked():
         have = [r["id"] for r in read_list(name)]
         if sid not in have:
@@ -710,6 +811,7 @@ def cmd_apply(_args):
     load_ini()
     apply_env(notes)
     apply_admins_env(notes)
+    apply_elevated(notes)
     for f in LISTS.values():
         if not os.path.exists(os.path.join(CONFIG_DATA, f)):
             write_text(os.path.join(CONFIG_DATA, f), "")
@@ -1639,7 +1741,7 @@ def installed_build():
 # `status` is talking to an older image and must not call it (an old image answers "usage" with exit 64).
 HUB_VERBS = ["status", "settings", "set-settings", "list", "set-list", "list-add", "list-remove", "players", "file",
              "set-file", "gamelog", "backups", "backup", "restore", "restore-mark", "import-save", "restart", "join-password"]
-CAPABILITIES = ["list-add", "list-remove", "gamelog", "backup-json", "backup-force-keep", "restore-marker", "save-guard", "settings-infile"]
+CAPABILITIES = ["list-add", "list-remove", "gamelog", "backup-json", "backup-force-keep", "restore-marker", "save-guard", "settings-infile", "elevated-users"]
 
 
 def cmd_status(_args):

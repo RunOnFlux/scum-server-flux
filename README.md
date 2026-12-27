@@ -139,6 +139,15 @@ While a marker waits, snapshots are skipped (`status.restoreMarkerPending`), so 
 by hand (`flux/restore-marker.json`, `{"time": epoch, "label": text}`) works too; it has no record, so this node's own
 snapshot counts as "not arrived yet".
 
+## Elevated users
+
+Some commands (`#SetInfiniteAmmo`, `#SetInfiniteStamina`) need the player's SteamID64 in the save's `elevated_users`
+table; there is no .ini list for it. `flux-scum list-add elevated <id>` / `list-remove elevated <id>` record what the
+owner wants in `flux/elevated-users.json` (data volume), and `apply` writes it to the live save before a start, never
+under a running game. Rows the save already has are taken into the list; a removed id is removed again if a restore or
+an import brings it back. On a new world with no save yet the ids wait for the restart after the world is created.
+A failure there is a warning and never stops a start. `list elevated` marks `pending` what the save does not hold yet.
+
 ## The stop
 
 **The server cannot be told to save.** SIGINT ends it at once (Wine's ExitProcess, exit 0, the log just stops, no
@@ -155,6 +164,7 @@ client** (none was available), so the image does not default to it: `SCUM_BATTLE
 
 ## Versions
 
+- 1.1.0: elevated users (the save's `elevated_users` table): `flux-scum list|list-add|list-remove elevated`, written to the save at the next start, capability `elevated-users`.
 - 1.0.5 (2026-11-23): an update that fails with SteamCMD's `state is 0x6 after update job` (Steam refuses the old build's manifests to an anonymous login once the container was recreated and its depotcache was gone) is retried ONCE as a fresh install over the files, the old build's record kept as `.pre-fresh` and put back when that fails or a stop interrupts it; SteamCMD's depotcache now lives on the install volume (`flux-steam/depotcache`), so a redeploy no longer loses it. Before, the server started the old build and refused every player on the new client (found on a server whose build 26864403 never installed).
 - 1.0.4 (2026-11-19): a restore is not done when the safety copy of the current save cannot be made (the backup folder full or unwritable): nothing is replaced and `lastRestore` says so, where before it restored anyway and said ok; a backup that cannot create its file answers `ok: false` instead of a traceback. The README default of `FLUX_BACKUP_KEEP` is 10, as the entrypoint sets it.
 - 1.0.3 (2026-11-16): the download says what it is doing: a line when each SteamCMD attempt starts and its progress (`steam: attempt 2/5: downloading 41.2% (6.5 of 14.5 GB)`) every `FLUX_PROGRESS_SECONDS` (30) while the numbers change, also for the new-build install. The game's FIRST run on an install rewrote `ServerSettings.ini` with its own defaults within seconds (measured with the real game 2026-11-15: name, password and players lost, and never applied again because the env value had not changed); once per install, after the world loads, the settings that went back to the game's default are put back and the server starts again (`ini-pin` / `ini-recover`).
