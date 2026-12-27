@@ -350,6 +350,54 @@ for i in 1 2 3 4 5 6 7 8; do scum list-add whitelist "$(printf '7656119%010d' "$
 wait
 check "eight concurrent list-add calls lose nothing" "8" "$(scum list whitelist | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["entries"]))')"
 
+# Elevated users: kept on the data volume, written to the save's own table only by `apply` (before a start).
+elev() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(" ".join(sorted(r[0] for r in c.execute("select user_id from elevated_users"))))' "$1"; }
+sql() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(sys.argv[2]); c.commit()' "$1" "$2"; }
+shown() { scum list elevated | python3 -c 'import json,sys; print(" ".join(e["id"][-2:] + ("*" if e["pending"] else "") for e in json.load(sys.stdin)["entries"]))'; }
+rm -f "${live}" "${live}-wal" "${live}-shm" "${snap}" "${data}/flux/elevated-users.json"
+check "no save: the list is empty" "" "$(shown)"
+check "an id can be added before there is a world" "True" "$(scum list-add elevated 76561198000000031 | jget changed)"
+check "apply says it is waiting for the world" "1" "$(scum apply | grep -c 'no save to write them to yet')"
+check "and never makes a save itself" "1" "$(status test -e "${live}")"
+mkdb "${live}" 1
+check "a save with no such table is a warning, and the start goes on" "1 0" "$(scum apply | grep -c 'WARN elevated users were not applied') $(status scum apply)"
+sql "${live}" 'CREATE TABLE elevated_users(user_id TEXT NOT NULL, PRIMARY KEY(user_id))'
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
+check "a change waits for a start" "31* 32" "$(shown)"
+check "the list command does not write the save" "76561198000000032" "$(elev "${live}")"
+scum apply >/dev/null
+check "apply adds the id and keeps the row that was there" "76561198000000031 76561198000000032" "$(elev "${live}")"
+check "and nothing is pending" "31 32" "$(shown)"
+check "adding it again changes nothing" "False" "$(scum list-add elevated 76561198000000031 | jget changed)"
+check "a second apply writes nothing" "0" "$(scum apply | grep -c 'elevated users')"
+# A restored or imported save: the ids the owner added come back, its other rows are its own.
+sql "${live}" 'DELETE FROM elevated_users'
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
+touch -d '2026-01-01' "${live}" "${live}-wal" 2>/dev/null
+mtime="$(stat -c %Y "${live}")"
+scum apply >/dev/null
+check "a save without the added id gets it again" "76561198000000031 76561198000000032" "$(elev "${live}")"
+check "and the write does not make the save look newer (db-guard compares times)" "${mtime}" "$(stat -c %Y "${live}")"
+check "a row the owner did not add is not taken into the list" "76561198000000031" "$(python3 -c 'import json;print(" ".join(json.load(open("'"${data}"'/flux/elevated-users.json"))["add"]))')"
+check "a removal shows as waiting for a start" "True 31 32*" "$(scum list-remove elevated 76561198000000032 | jget changed) $(shown)"
+scum apply >/dev/null
+check "and applied at the start" "76561198000000031" "$(elev "${live}")"
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
+scum apply >/dev/null
+check "a removed id stays removed when an older save brings it back" "76561198000000031" "$(elev "${live}")"
+check "and can be added again" "True" "$(scum list-add elevated 76561198000000032 | jget changed)"
+check "removing an id that is not there is ok, unchanged" "False" "$(scum list-remove elevated 76561198000000099 | jget changed)"
+check "a bad id is refused" "1" "$(status scum list-add elevated nope)"
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000033')"
+check "adding a row the save already has is unchanged, and recorded" "False 1" "$(scum list-add elevated 76561198000000033 | jget changed) $(grep -c 76561198000000033 "${data}/flux/elevated-users.json")"
+check "set-list does not take it" "64" "$(status scum set-list elevated '{"ids": []}')"
+printf 'not json' >"${data}/flux/elevated-users.json"
+check "a damaged list file does not stop a start" "0" "$(status scum apply)"
+check "and is not replaced by a start" "not json" "$(cat "${data}/flux/elevated-users.json")"
+scum list-add elevated 76561198000000034 >/dev/null
+check "a change in the panel keeps the damaged file aside" "not json" "$(cat "${data}/flux/elevated-users.json.damaged")"
+rm -f "${data}/flux/elevated-users.json" "${data}/flux/elevated-users.json.damaged"
+
 # The game's own logs: kinds, tail, UTF-16LE, caps.
 python3 - "${saved}/SaveFiles/Logs" <<'PY'
 import sys, os
