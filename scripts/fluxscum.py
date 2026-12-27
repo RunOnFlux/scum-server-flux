@@ -458,24 +458,39 @@ def query_elevated(path):
 
 
 def save_elevated(path):
-    """As query_elevated, but [] when there is no save or table to read."""
+    """As query_elevated, but [] when there is no save or table to read. A save that is only busy still
+    raises: "nobody is in it" would be an answer, and a wrong one."""
     try:
         return query_elevated(path) if os.path.isfile(path) else []
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        if "locked" in str(e) or "busy" in str(e):
+            raise
         return []
 
 
 def elevated_shown():
     """(ids as the panel lists them, ids the save already holds)."""
-    have = save_elevated(LIVE_DB if os.path.isfile(LIVE_DB) else SNAP_DB)
+    try:
+        have = save_elevated(LIVE_DB if os.path.isfile(LIVE_DB) else SNAP_DB)
+    except sqlite3.Error:
+        fail("The save is busy. Try again in a moment.")
     add, remove = read_elevated()
     return [i for i in dict.fromkeys(add + have) if i not in remove], have
 
 
+def elevated_file_damaged():
+    return os.path.exists(ELEVATED_FILE) and not isinstance(read_json(ELEVATED_FILE), dict)
+
+
 def change_elevated(sid, adding):
     with locked():
+        if elevated_file_damaged():
+            os.replace(ELEVATED_FILE, ELEVATED_FILE + ".damaged")  # kept, not silently overwritten
         shown, _have = elevated_shown()
         if (sid in shown) == adding:
+            add, remove = read_elevated()
+            if adding and sid not in add:
+                write_elevated(add + [sid], remove)  # in the save already: recorded, so a restore keeps it
             out({"ok": True, "name": ELEVATED, "id": sid, "changed": False, "count": len(shown)})
             return
         if adding and len(shown) >= 5000:
@@ -509,8 +524,10 @@ def apply_elevated(notes):
     owner's file is only read, so a file that has not arrived on this node yet is never replaced.
     Never stops a start: whatever goes wrong is a warning."""
     try:
+        if not os.path.exists(ELEVATED_FILE):
+            return  # never used: no lock to wait for
         with locked():
-            if os.path.exists(ELEVATED_FILE) and not isinstance(read_json(ELEVATED_FILE), dict):
+            if elevated_file_damaged():
                 notes.append("WARN elevated users: the list file cannot be read; the save is left as it is")
                 return
             add, remove = read_elevated()
@@ -541,7 +558,11 @@ def parse_ids(values):
 def cmd_list(args):
     if args and args[0] == ELEVATED:
         shown, have = elevated_shown()
-        out({"name": ELEVATED, "entries": [{"id": i, "extra": "", "pending": i not in have} for i in shown]})
+        entries = [{"id": i, "extra": "", "pending": i not in have} for i in shown]
+        # Removed, but the save holds it until the next start: said, or the list would look already clean.
+        removed = read_elevated()[1]
+        entries += [{"id": i, "extra": "", "pending": True, "removing": True} for i in removed if i in have]
+        out({"name": ELEVATED, "entries": entries})
         return
     if not args or args[0] not in LISTS:
         fail(f"usage: list {{{'|'.join([*LISTS, ELEVATED])}}}", 64)

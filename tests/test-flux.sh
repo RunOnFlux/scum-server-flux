@@ -379,7 +379,7 @@ scum apply >/dev/null
 check "a save without the added id gets it again" "76561198000000031 76561198000000032" "$(elev "${live}")"
 check "and the write does not make the save look newer (db-guard compares times)" "${mtime}" "$(stat -c %Y "${live}")"
 check "a row the owner did not add is not taken into the list" "76561198000000031" "$(python3 -c 'import json;print(" ".join(json.load(open("'"${data}"'/flux/elevated-users.json"))["add"]))')"
-check "a removal is listed at once" "True 31" "$(scum list-remove elevated 76561198000000032 | jget changed) $(shown)"
+check "a removal shows as waiting for a start" "True 31 32*" "$(scum list-remove elevated 76561198000000032 | jget changed) $(shown)"
 scum apply >/dev/null
 check "and applied at the start" "76561198000000031" "$(elev "${live}")"
 sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
@@ -388,11 +388,15 @@ check "a removed id stays removed when an older save brings it back" "7656119800
 check "and can be added again" "True" "$(scum list-add elevated 76561198000000032 | jget changed)"
 check "removing an id that is not there is ok, unchanged" "False" "$(scum list-remove elevated 76561198000000099 | jget changed)"
 check "a bad id is refused" "1" "$(status scum list-add elevated nope)"
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000033')"
+check "adding a row the save already has is unchanged, and recorded" "False 1" "$(scum list-add elevated 76561198000000033 | jget changed) $(grep -c 76561198000000033 "${data}/flux/elevated-users.json")"
 check "set-list does not take it" "64" "$(status scum set-list elevated '{"ids": []}')"
 printf 'not json' >"${data}/flux/elevated-users.json"
 check "a damaged list file does not stop a start" "0" "$(status scum apply)"
-check "and is not replaced" "not json" "$(cat "${data}/flux/elevated-users.json")"
-rm -f "${data}/flux/elevated-users.json"
+check "and is not replaced by a start" "not json" "$(cat "${data}/flux/elevated-users.json")"
+scum list-add elevated 76561198000000034 >/dev/null
+check "a change in the panel keeps the damaged file aside" "not json" "$(cat "${data}/flux/elevated-users.json.damaged")"
+rm -f "${data}/flux/elevated-users.json" "${data}/flux/elevated-users.json.damaged"
 
 # The game's own logs: kinds, tail, UTF-16LE, caps.
 python3 - "${saved}/SaveFiles/Logs" <<'PY'
