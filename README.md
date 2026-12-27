@@ -144,8 +144,9 @@ snapshot counts as "not arrived yet".
 Some commands (`#SetInfiniteAmmo`, `#SetInfiniteStamina`) need the player's SteamID64 in the save's `elevated_users`
 table; there is no .ini list for it. `flux-scum list-add elevated <id>` / `list-remove elevated <id>` record what the
 owner wants in `flux/elevated-users.json` (data volume), and `apply` writes it to the live save before a start, never
-under a running game. Rows the save already has are taken into the list; a removed id is removed again if a restore or
-an import brings it back. On a new world with no save yet the ids wait for the restart after the world is created.
+under a running game. Rows the owner did not add here are the save's own and are left alone; an added id is added
+again, and a removed one removed again, after a restore or an import. `apply` only reads the file, and keeps the save's
+time, so `db-guard` does not take the write for play. On a new world with no save yet the ids wait for the restart after the world is created.
 A failure there is a warning and never stops a start. `list elevated` marks `pending` what the save does not hold yet.
 
 ## The stop

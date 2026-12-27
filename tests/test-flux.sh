@@ -360,7 +360,7 @@ check "an id can be added before there is a world" "True" "$(scum list-add eleva
 check "apply says it is waiting for the world" "1" "$(scum apply | grep -c 'no save to write them to yet')"
 check "and never makes a save itself" "1" "$(status test -e "${live}")"
 mkdb "${live}" 1
-check "a save with no such table is left alone, and the start goes on" "0" "$(status scum apply)"
+check "a save with no such table is a warning, and the start goes on" "1 0" "$(scum apply | grep -c 'WARN elevated users were not applied') $(status scum apply)"
 sql "${live}" 'CREATE TABLE elevated_users(user_id TEXT NOT NULL, PRIMARY KEY(user_id))'
 sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
 check "a change waits for a start" "31* 32" "$(shown)"
@@ -370,10 +370,15 @@ check "apply adds the id and keeps the row that was there" "76561198000000031 76
 check "and nothing is pending" "31 32" "$(shown)"
 check "adding it again changes nothing" "False" "$(scum list-add elevated 76561198000000031 | jget changed)"
 check "a second apply writes nothing" "0" "$(scum apply | grep -c 'elevated users')"
-# A restored or imported save without the rows gets them back, the adopted one too.
+# A restored or imported save: the ids the owner added come back, its other rows are its own.
 sql "${live}" 'DELETE FROM elevated_users'
+sql "${live}" "INSERT INTO elevated_users VALUES('76561198000000032')"
+touch -d '2026-01-01' "${live}" "${live}-wal" 2>/dev/null
+mtime="$(stat -c %Y "${live}")"
 scum apply >/dev/null
-check "a save without the rows gets them again" "76561198000000031 76561198000000032" "$(elev "${live}")"
+check "a save without the added id gets it again" "76561198000000031 76561198000000032" "$(elev "${live}")"
+check "and the write does not make the save look newer (db-guard compares times)" "${mtime}" "$(stat -c %Y "${live}")"
+check "a row the owner did not add is not taken into the list" "76561198000000031" "$(python3 -c 'import json;print(" ".join(json.load(open("'"${data}"'/flux/elevated-users.json"))["add"]))')"
 check "a removal is listed at once" "True 31" "$(scum list-remove elevated 76561198000000032 | jget changed) $(shown)"
 scum apply >/dev/null
 check "and applied at the start" "76561198000000031" "$(elev "${live}")"
@@ -386,6 +391,7 @@ check "a bad id is refused" "1" "$(status scum list-add elevated nope)"
 check "set-list does not take it" "64" "$(status scum set-list elevated '{"ids": []}')"
 printf 'not json' >"${data}/flux/elevated-users.json"
 check "a damaged list file does not stop a start" "0" "$(status scum apply)"
+check "and is not replaced" "not json" "$(cat "${data}/flux/elevated-users.json")"
 rm -f "${data}/flux/elevated-users.json"
 
 # The game's own logs: kinds, tail, UTF-16LE, caps.

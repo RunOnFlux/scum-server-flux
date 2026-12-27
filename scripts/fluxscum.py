@@ -447,24 +447,27 @@ def write_elevated(add, remove):
     write_json(ELEVATED_FILE, {"add": add, "remove": remove})
 
 
-def save_elevated(path):
-    """The SteamID64s in a save's elevated_users table, or None when there is no save or table to read."""
-    if not os.path.isfile(path):
-        return None
+def query_elevated(path):
+    """The SteamID64s in a save's elevated_users table. Raises sqlite3.Error when it cannot be read."""
+    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     try:
-        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-        try:
-            rows = c.execute("SELECT user_id FROM elevated_users").fetchall()
-        finally:
-            c.close()
-    except sqlite3.Error:
-        return None
+        rows = c.execute("SELECT user_id FROM elevated_users").fetchall()
+    finally:
+        c.close()
     return [str(r[0]) for r in rows if STEAM_ID_RE.match(str(r[0]))]
+
+
+def save_elevated(path):
+    """As query_elevated, but [] when there is no save or table to read."""
+    try:
+        return query_elevated(path) if os.path.isfile(path) else []
+    except sqlite3.Error:
+        return []
 
 
 def elevated_shown():
     """(ids as the panel lists them, ids the save already holds)."""
-    have = save_elevated(LIVE_DB if os.path.isfile(LIVE_DB) else SNAP_DB) or []
+    have = save_elevated(LIVE_DB if os.path.isfile(LIVE_DB) else SNAP_DB)
     add, remove = read_elevated()
     return [i for i in dict.fromkeys(add + have) if i not in remove], have
 
@@ -484,33 +487,44 @@ def change_elevated(sid, adding):
     out({"ok": True, "name": ELEVATED, "id": sid, "changed": True, "count": len(shown) + (1 if adding else -1)})
 
 
+def write_save_elevated(insert, delete):
+    """Writes the table and puts the save's time back: db-guard compares it with the other node's snapshot
+    to know whether this copy was played on since, and our write is not play."""
+    before = max(os.path.getmtime(p) for p in (LIVE_DB, LIVE_DB + "-wal") if os.path.isfile(p))
+    c = sqlite3.connect(f"file:{LIVE_DB}?mode=rw", uri=True, timeout=10)
+    try:
+        with c:
+            c.executemany("INSERT OR IGNORE INTO elevated_users (user_id) VALUES (?)", [(i,) for i in insert])
+            c.executemany("DELETE FROM elevated_users WHERE user_id = ?", [(i,) for i in delete])
+    finally:
+        c.close()
+        for path in (LIVE_DB, LIVE_DB + "-wal"):
+            if os.path.isfile(path):
+                os.utime(path, (time.time(), before))
+
+
 def apply_elevated(notes):
     """Before the game starts (never while it runs): the save's elevated_users table gets the ids the owner
-    added and loses the ones they removed. Rows that are there without the owner having asked (a save from
-    another server, one edited by hand) are taken into the list, so a later restore does not lose them.
+    added and loses the ones they removed. Every other row is the save's own and is left alone, and the
+    owner's file is only read, so a file that has not arrived on this node yet is never replaced.
     Never stops a start: whatever goes wrong is a warning."""
     try:
         with locked():
-            add, remove = read_elevated()
-            have = save_elevated(LIVE_DB)
-            if have is None:
-                if add:
-                    notes.append("elevated users: no save to write them to yet; they are added at the first restart after the world exists")
+            if os.path.exists(ELEVATED_FILE) and not isinstance(read_json(ELEVATED_FILE), dict):
+                notes.append("WARN elevated users: the list file cannot be read; the save is left as it is")
                 return
-            found = [i for i in have if i not in add and i not in remove]
-            if found:
-                write_elevated(add + found, remove)
-            insert = [(i,) for i in add if i not in have]
-            delete = [(i,) for i in remove if i in have]
+            add, remove = read_elevated()
+            if not add and not remove:
+                return
+            if not os.path.isfile(LIVE_DB):
+                notes.append("elevated users: no save to write them to yet; they are added at the first restart after the world exists")
+                return
+            have = query_elevated(LIVE_DB)
+            insert = [i for i in add if i not in have]
+            delete = [i for i in remove if i in have]
             if not insert and not delete:
                 return
-            c = sqlite3.connect(f"file:{LIVE_DB}?mode=rw", uri=True, timeout=10)
-            try:
-                with c:
-                    c.executemany("INSERT OR IGNORE INTO elevated_users (user_id) VALUES (?)", insert)
-                    c.executemany("DELETE FROM elevated_users WHERE user_id = ?", delete)
-            finally:
-                c.close()
+            write_save_elevated(insert, delete)
         notes.append(f"elevated users: {len(insert)} added to the save, {len(delete)} removed")
     except Exception as e:  # noqa: BLE001 - a start matters more than this list
         notes.append(f"WARN elevated users were not applied: {e}")
